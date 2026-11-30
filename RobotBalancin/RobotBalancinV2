@@ -9,7 +9,7 @@ PROYECTO: Robot Balancín Seguidor de Línea (Grupo 2)
   2. Medir en la App el ángulo de equilibrio estático y anotarlo en 'offsetAngulo'.
   3. Subir Kp de P1 hasta sostenerse de pie, luego subir Kd para quitar vibración.
   4. Activar P2 (Velocidad) para evitar deriva y finalmente P3 en modo AUTÓNOMO.
-- RESULTADOS OBTENIDOS (Anotar mañana tras pruebas):
+- RESULTADOS OBTENIDOS :
   * offsetAngulo = 0.0
   * P1 (Equilibrio): Kp = 25.0, Ki = 0.5, Kd = 0.5
   * P2 (Velocidad):  Kp = 1.5,  Ki = 0.1, Kd = 0.0
