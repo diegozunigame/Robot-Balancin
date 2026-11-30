@@ -304,14 +304,14 @@ void loop() {
     }
   }
 
-  // 3. Envío de Telemetría hacia tu App Android (cada 100 ms)
+  // 3. Envío de Telemetría hacia App Android (cada 100 ms)
   if (tiempoActual - tiempoAnteriorTelemetria >= INTERVALO_TELEMETRIA_MS) {
     tiempoAnteriorTelemetria = tiempoActual;
 
     if (SerialBT.hasClient()) {
       String textoModo = emergenciaActiva ? "EMERGENCIA" : (modoAutonomo ? "AUTONOMO" : "MANUAL");
       
-      // Formato exacto que espera tu App: MODO,ANGULO,ERROR\n
+      // Formato exacto que espera de la  App: MODO,ANGULO,ERROR\n
       SerialBT.print(textoModo);
       SerialBT.print(",");
       SerialBT.print(anguloActual, 1);
