@@ -8,7 +8,7 @@
 BluetoothSerial SerialBT;
 
 // ==========================================
-// 1. DEFINICIÓN DE PINES (Ajustables al armar)
+// 1. DEFINICIÓN DE PINES 
 // ==========================================
 // Encoders
 #define ENC_IZQ_A 18
@@ -31,7 +31,7 @@ BluetoothSerial SerialBT;
 bool emergenciaActiva = false;
 bool modoAutonomo = false; // false = MANUAL, true = AUTONOMO
 
-// Órdenes de movimiento en Modo Manual (desde la cruceta de tu App)
+// Órdenes de movimiento en Modo Manual
 float velManual = 0.0;
 float giroManual = 0.0;
 
