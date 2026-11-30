@@ -1,7 +1,7 @@
 
 /*
 *  FUNCIÓN: El siguiente código es para verificar las conexiones de los motores
-  y el driver. Además de verificar el sentido de giro correcto.
+  y el puente H. Además de verificar el sentido de giro correcto.
   Se ocupan las instrucciones básicas para verificar movimiento.
 */
 
