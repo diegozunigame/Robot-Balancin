@@ -1,3 +1,5 @@
+### PRUEBA DEL SENSOR INFRARROJO TCRT5000 ### 
+### ### ### ### ### ### ### ### ### ### ### ###
 
 // Definición de los pines: {Pin para D0 (Digital), Pin para A0 (Analógico)}
 int pinesSensorIzquierdo[2] = {18, 19}; // Pin 18 -> D0, Pin 19 -> A0
