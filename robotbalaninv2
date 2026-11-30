@@ -1,0 +1,372 @@
+/*
+========================================================================
+PROYECTO: Robot Balancín Seguidor de Línea (Grupo 2)
+========================================================================
+- ÚLTIMA MODIFICACIÓN: Integración de lectura MPU6050 (filtro complementario),
+  barra de 8 sensores IR, compensación de zona muerta PWM y app Bluetooth.
+- METODOLOGÍA DE CALIBRACIÓN:
+  1. Dejar P2 (Velocidad) y P3 (Línea) en 0 y modo MANUAL.
+  2. Medir en la App el ángulo de equilibrio estático y anotarlo en 'offsetAngulo'.
+  3. Subir Kp de P1 hasta sostenerse de pie, luego subir Kd para quitar vibración.
+  4. Activar P2 (Velocidad) para evitar deriva y finalmente P3 en modo AUTÓNOMO.
+- RESULTADOS OBTENIDOS (Anotar mañana tras pruebas):
+  * offsetAngulo = 0.0
+  * P1 (Equilibrio): Kp = 25.0, Ki = 0.5, Kd = 0.5
+  * P2 (Velocidad):  Kp = 1.5,  Ki = 0.1, Kd = 0.0
+  * P3 (Línea):      Kp = 2.0,  Ki = 0.0, Kd = 0.5
+========================================================================
+*/
+
+//######################################################################
+//############################  LIBRERIAS  #############################
+//######################################################################
+#include "Wire.h"
+#include "I2Cdev.h"
+#include "MPU6050.h"
+#include "BluetoothSerial.h"
+
+#if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
+#error Bluetooth no esta habilitado en esta placa
+#endif
+
+//######################################################################
+//##############################  PINES  ###############################
+//######################################################################
+//====================  I2C (MPU6050)  ====================
+#define PIN_SDA 21
+#define PIN_SCL 22
+
+//====================  ENCODERS  ====================
+#define ENC_IZQ_A 18
+#define ENC_IZQ_B 19
+#define ENC_DER_A 5
+#define ENC_DER_B 17
+
+//====================  MOTORES (Puente H)  ====================
+#define MOTOR_IZQ_PWM 14
+#define MOTOR_IZQ_IN1 27
+#define MOTOR_IZQ_IN2 12
+
+#define MOTOR_DER_PWM 13
+#define MOTOR_DER_IN1 4
+#define MOTOR_DER_IN2 15
+
+//====================  BARRA 8 SENSORES IR (Solo pines ADC1)  ====================
+const int pinesIR[8] = {36, 39, 34, 35, 32, 33, 25, 26};
+const int pesosIR[8] = {-7, -5, -3, -1, 1, 3, 5, 7};
+const int UMBRAL_NEGRO = 3500; // > 3500 detecta línea negra (ajustar según pista)
+
+//######################################################################
+//######################  VARIABLES GLOBALES  ##########################
+//######################################################################
+MPU6050 mpu(0x68);
+BluetoothSerial SerialBT;
+
+// Estados del sistema
+bool emergenciaActiva = false;
+bool modoAutonomo = false; // false = MANUAL, true = AUTONOMO
+
+// Órdenes desde App (Cruceta)
+float velManual = 0.0;
+float giroManual = 0.0;
+
+// Variables de sensores y calibración física
+float anguloActual = 0.0;
+float giroX = 0.0;          // Velocidad angular del giroscopio (°/s)
+float velActual = 0.0;      // Velocidad lineal desde encoders (pulsos/s)
+float errorLinea = 0.0;     // Desviación respecto a la línea (-7 a +7)
+float offsetAngulo = 0.0;   // Ángulo real del centro de masa (ajustar en físico)
+
+// Compensación mecánica de motores (ajustar si un motor tira más o tiene zona muerta)
+int minPWM_Izq = 10;
+int minPWM_Der = 10;
+float factorMotorDer = 1.0; // Bajar (ej. 0.85) si el motor derecho gira más rápido
+
+// Ganancias y memoria de los 3 PID
+// P1: Equilibrio
+float kp_eq = 25.0, ki_eq = 0.5, kd_eq = 0.5;
+float int_eq = 0.0;
+
+// P2: Velocidad
+float kp_vel = 1.5, ki_vel = 0.1, kd_vel = 0.0;
+float int_vel = 0.0, errAnt_vel = 0.0;
+
+// P3: Línea (Control PD: Ki = 0 para evitar coleo en curvas)
+float kp_lin = 2.0, ki_lin = 0.0, kd_lin = 0.5;
+float int_lin = 0.0, errAnt_lin = 0.0;
+
+// Conteo de encoders y temporizadores
+volatile long pulsosIzq = 0;
+volatile long pulsosDer = 0;
+long pulsosIzqAnt = 0;
+long pulsosDerAnt = 0;
+
+unsigned long tiempoAnteriorControl = 0;
+unsigned long tiempoAnteriorTelemetria = 0;
+const int INTERVALO_CONTROL_MS = 5;      // 200 Hz (cada 5 ms) para mayor estabilidad
+const int INTERVALO_TELEMETRIA_MS = 100; // 10 Hz (cada 100 ms) hacia la App
+
+//######################################################################
+//###################  INTERRUPCIONES Y FUNCIONES  #####################
+//######################################################################
+void IRAM_ATTR leerEncoderIzq() {
+  if (digitalRead(ENC_IZQ_B) == HIGH) pulsosIzq++;
+  else pulsosIzq--;
+}
+
+void IRAM_ATTR leerEncoderDer() {
+  if (digitalRead(ENC_DER_B) == HIGH) pulsosDer++;
+  else pulsosDer--;
+}
+
+// FUNCIÓN: Cálculo PID estándar con protección anti-windup
+float calcularPID(float setpoint, float medicion, float kp, float ki, float kd,
+                  float &integral, float &errorAnterior, float dt, float limiteIntegral) {
+  float error = setpoint - medicion;
+  integral = constrain(integral + (error * dt), -limiteIntegral, limiteIntegral);
+  float derivada = (error - errorAnterior) / dt;
+  errorAnterior = error;
+  return (kp * error) + (ki * integral) + (kd * derivada);
+}
+
+void resetearPIDs() {
+  int_eq = 0.0;
+  int_vel = 0.0; errAnt_vel = 0.0;
+  int_lin = 0.0; errAnt_lin = 0.0;
+}
+
+// FUNCIÓN: Lee MPU6050 y aplica filtro complementario (98% giroscopio + 2% acelerómetro)
+void actualizarIMU(float dt) {
+  int16_t ax, ay, az, gx, gy, gz;
+  mpu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+
+  // Conversión a °/s (sensibilidad 500°/s -> factor 65.5)
+  giroX = gx / 65.5;
+
+  // Cálculo de inclinación por gravedad (cambia 'ay' por 'ax' si montaron el sensor girado 90°)
+  float anguloAcel = atan2(ay, sqrt((long)az * az + (long)ax * ax)) * 180.0 / PI;
+
+  static float anguloFiltrado = 0.0;
+  anguloFiltrado = 0.98 * (anguloFiltrado + giroX * dt) + 0.02 * anguloAcel;
+
+  anguloActual = anguloFiltrado - offsetAngulo;
+}
+
+// FUNCIÓN: Lee los 8 sensores IR y devuelve error ponderado (-7 izquierda a +7 derecha)
+float leerSensoresLinea() {
+  int sumaPonderada = 0;
+  int sensoresActivos = 0;
+
+  for (int i = 0; i < 8; i++) {
+    int esNegro = (analogRead(pinesIR[i]) > UMBRAL_NEGRO) ? 1 : 0;
+    sumaPonderada += esNegro * pesosIR[i];
+    sensoresActivos += esNegro;
+  }
+
+  if (sensoresActivos > 0) {
+    return (float)sumaPonderada / sensoresActivos;
+  }
+  return errorLinea; // Si pierde la línea brevemente, mantiene el último error conocido
+}
+
+// FUNCIÓN: Suaviza cambios bruscos de PWM (rampa) para proteger motores y baterías
+int aplicarRampa(int actual, int objetivo, int paso) {
+  if ((objetivo > 0 && actual < 0) || (objetivo < 0 && actual > 0)) {
+    paso = paso / 3; // Suaviza inversión de giro
+  }
+  if (objetivo - actual > paso) return actual + paso;
+  if (objetivo - actual < -paso) return actual - paso;
+  return objetivo;
+}
+
+// FUNCIÓN: Compensa zona muerta, aplica rampa y envía señales al Puente H
+void moverMotores(int pwmIzqReq, int pwmDerReq, bool detenerInmediato) {
+  static int pwmIzqSuave = 0;
+  static int pwmDerSuave = 0;
+
+  if (detenerInmediato) {
+    pwmIzqSuave = 0;
+    pwmDerSuave = 0;
+    digitalWrite(MOTOR_IZQ_IN1, LOW); digitalWrite(MOTOR_IZQ_IN2, LOW);
+    digitalWrite(MOTOR_DER_IN1, LOW); digitalWrite(MOTOR_DER_IN2, LOW);
+    analogWrite(MOTOR_IZQ_PWM, 0);
+    analogWrite(MOTOR_DER_PWM, 0);
+    return;
+  }
+
+  // Compensación de zona muerta
+  int pwmIzqUtil = 0;
+  if (pwmIzqReq > 0) pwmIzqUtil = map(constrain(pwmIzqReq, 1, 255), 1, 255, minPWM_Izq, 255);
+  else if (pwmIzqReq < 0) pwmIzqUtil = map(constrain(pwmIzqReq, -255, -1), -1, -255, -minPWM_Izq, -255);
+
+  int pwmDerUtil = 0;
+  if (pwmDerReq > 0) pwmDerUtil = map(constrain(pwmDerReq, 1, 255), 1, 255, minPWM_Der, 255) * factorMotorDer;
+  else if (pwmDerReq < 0) pwmDerUtil = map(constrain(pwmDerReq, -255, -1), -1, -255, -minPWM_Der, -255) * factorMotorDer;
+
+  // Aplicar rampa (máximo cambio de 25 PWM cada 5 ms)
+  pwmIzqSuave = aplicarRampa(pwmIzqSuave, pwmIzqUtil, 25);
+  pwmDerSuave = aplicarRampa(pwmDerSuave, pwmDerUtil, 25);
+
+  // Enviar a Motor Izquierdo
+  digitalWrite(MOTOR_IZQ_IN1, pwmIzqSuave > 0 ? HIGH : LOW);
+  digitalWrite(MOTOR_IZQ_IN2, pwmIzqSuave < 0 ? HIGH : LOW);
+  analogWrite(MOTOR_IZQ_PWM, abs(pwmIzqSuave));
+
+  // Enviar a Motor Derecho
+  digitalWrite(MOTOR_DER_IN1, pwmDerSuave > 0 ? HIGH : LOW);
+  digitalWrite(MOTOR_DER_IN2, pwmDerSuave < 0 ? HIGH : LOW);
+  analogWrite(MOTOR_DER_PWM, abs(pwmDerSuave));
+}
+
+// FUNCIÓN: Procesa órdenes desde MIT App Inventor
+void leerBluetooth() {
+  while (SerialBT.available()) {
+    String mensaje = SerialBT.readStringUntil('\n');
+    mensaje.trim();
+    if (mensaje.length() == 0) continue;
+
+    if (mensaje == "E:1") {
+      emergenciaActiva = true; velManual = 0; giroManual = 0; resetearPIDs();
+      Serial.println(">> PARADA DE EMERGENCIA");
+    } 
+    else if (mensaje == "E:0") {
+      emergenciaActiva = false; resetearPIDs();
+      Serial.println(">> SISTEMA REANUDADO");
+    }
+    else if (mensaje == "M:0") {
+      modoAutonomo = false; velManual = 0; giroManual = 0; resetearPIDs();
+      Serial.println(">> MODO: MANUAL");
+    } 
+    else if (mensaje == "M:1") {
+      modoAutonomo = true; velManual = 0; giroManual = 0; resetearPIDs();
+      Serial.println(">> MODO: AUTONOMO");
+    }
+    else if (mensaje == "F") { velManual = 30.0;  giroManual = 0.0;   Serial.println(">> FLECHA: ADELANTE (F)"); }
+    else if (mensaje == "B") { velManual = -30.0; giroManual = 0.0;   Serial.println(">> FLECHA: ATRAS (B)"); }
+    else if (mensaje == "I") { velManual = 0.0;   giroManual = -45.0; Serial.println(">> FLECHA: IZQUIERDA (I)"); }
+    else if (mensaje == "D") { velManual = 0.0;   giroManual = 45.0;  Serial.println(">> FLECHA: DERECHA (D)"); }
+    else if (mensaje == "Q") { velManual = 0.0;   giroManual = 0.0;   Serial.println(">> FLECHA: QUIETO (Q)"); }
+    else if (mensaje.startsWith("P1:") || mensaje.startsWith("P2:") || mensaje.startsWith("P3:")) {
+      int c1 = mensaje.indexOf(',');
+      int c2 = mensaje.indexOf(',', c1 + 1);
+      if (c1 > 0 && c2 > c1) {
+        float p = mensaje.substring(3, c1).toFloat();
+        float i = mensaje.substring(c1 + 1, c2).toFloat();
+        float d = mensaje.substring(c2 + 1).toFloat();
+
+        if (mensaje.startsWith("P1:"))      { kp_eq = p;  ki_eq = i;  kd_eq = d;  Serial.printf("P1(Eq)-> %.2f, %.2f, %.2f\n", p, i, d); }
+        else if (mensaje.startsWith("P2:")) { kp_vel = p; ki_vel = i; kd_vel = d; Serial.printf("P2(Vel)-> %.2f, %.2f, %.2f\n", p, i, d); }
+        else if (mensaje.startsWith("P3:")) { kp_lin = p; ki_lin = i; kd_lin = d; Serial.printf("P3(Lin)-> %.2f, %.2f, %.2f\n", p, i, d); }
+      }
+    }
+  }
+}
+
+//######################################################################
+//#########################  SETUP Y LOOP  #############################
+//######################################################################
+void setup() {
+  Serial.begin(115200);
+  SerialBT.begin("Robot_Balancin_Grupo2");
+
+  // Iniciar bus I2C y sensor MPU6050
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClock(400000);
+  mpu.initialize();
+  mpu.setDLPFMode(3);            // Filtro pasabajos 42 Hz (reduce vibración de motores)
+  mpu.setFullScaleGyroRange(1);  // Rango giroscopio 500°/s
+  mpu.setFullScaleAccelRange(2); // Rango acelerómetro 8g
+
+  // Descartar primeras lecturas de estabilización
+  delay(1000);
+  int16_t ax, ay, az, gx, gy, gz;
+  for (int i = 0; i < 20; i++) {
+    mpu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+    delay(5);
+  }
+
+  // Configurar Encoders
+  pinMode(ENC_IZQ_A, INPUT_PULLUP); pinMode(ENC_IZQ_B, INPUT_PULLUP);
+  pinMode(ENC_DER_A, INPUT_PULLUP); pinMode(ENC_DER_B, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(ENC_IZQ_A), leerEncoderIzq, RISING);
+  attachInterrupt(digitalPinToInterrupt(ENC_DER_A), leerEncoderDer, RISING);
+
+  // Configurar Motores
+  pinMode(MOTOR_IZQ_PWM, OUTPUT); pinMode(MOTOR_IZQ_IN1, OUTPUT); pinMode(MOTOR_IZQ_IN2, OUTPUT);
+  pinMode(MOTOR_DER_PWM, OUTPUT); pinMode(MOTOR_DER_IN1, OUTPUT); pinMode(MOTOR_DER_IN2, OUTPUT);
+  moverMotores(0, 0, true);
+
+  Serial.println("Sistema iniciado correctamente.");
+}
+
+void loop() {
+  leerBluetooth();
+
+  unsigned long tiempoActual = millis();
+
+  // Lazo principal de control cada 5 ms (200 Hz)
+  if (tiempoActual - tiempoAnteriorControl >= INTERVALO_CONTROL_MS) {
+    float dt = (tiempoActual - tiempoAnteriorControl) / 1000.0;
+    tiempoAnteriorControl = tiempoActual;
+
+    // 1. Leer sensores
+    actualizarIMU(dt);
+    errorLinea = leerSensoresLinea();
+
+    long deltaIzq = pulsosIzq - pulsosIzqAnt;
+    long deltaDer = pulsosDer - pulsosDerAnt;
+    pulsosIzqAnt = pulsosIzq;
+    pulsosDerAnt = pulsosDer;
+    velActual = ((deltaIzq + deltaDer) / 2.0) / dt;
+
+    // 2. Corte de seguridad por Emergencia o Caída (> 35°)
+    if (emergenciaActiva || abs(anguloActual) > 35.0) {
+      moverMotores(0, 0, true);
+      resetearPIDs();
+    } 
+    else {
+      // 3. PID de Velocidad -> Ángulo objetivo
+      float velDeseada = modoAutonomo ? 35.0 : velManual;
+      float anguloObjetivo = calcularPID(velDeseada, velActual, kp_vel, ki_vel, kd_vel, int_vel, errAnt_vel, dt, 8.0);
+      anguloObjetivo = constrain(anguloObjetivo, -6.0, 6.0);
+
+      // 4. PID de Equilibrio (usa giroX directo en Derivada para eliminar ruido)
+      float errorEq = anguloObjetivo - anguloActual;
+      int_eq = constrain(int_eq + (errorEq * dt), -120.0, 120.0);
+      float pwmBase = (kp_eq * errorEq) + (ki_eq * int_eq) - (kd_eq * giroX);
+
+      // 5. PID de Línea (Autónomo) o Giro Directo (Manual)
+      float pwmGiro = 0.0;
+      if (modoAutonomo) {
+        pwmGiro = calcularPID(0.0, errorLinea, kp_lin, ki_lin, kd_lin, int_lin, errAnt_lin, dt, 50.0);
+      } else {
+        pwmGiro = giroManual;
+      }
+
+      // 6. Mezcla diferencial (invierte giro de línea si retrocede para recuperar equilibrio)
+      int pwmIzq, pwmDer;
+      if (pwmBase >= 0) {
+        pwmIzq = pwmBase + pwmGiro;
+        pwmDer = pwmBase - pwmGiro;
+      } else {
+        pwmIzq = pwmBase - pwmGiro;
+        pwmDer = pwmBase + pwmGiro;
+      }
+
+      moverMotores(pwmIzq, pwmDer, false);
+    }
+  }
+
+  // Envío de telemetría a tu App cada 100 ms
+  if (tiempoActual - tiempoAnteriorTelemetria >= INTERVALO_TELEMETRIA_MS) {
+    tiempoAnteriorTelemetria = tiempoActual;
+    if (SerialBT.hasClient()) {
+      String textoModo = emergenciaActiva ? "EMERGENCIA" : (modoAutonomo ? "AUTONOMO" : "MANUAL");
+      SerialBT.print(textoModo);
+      SerialBT.print(",");
+      SerialBT.print(anguloActual, 1);
+      SerialBT.print(",");
+      SerialBT.println((int)errorLinea);
+    }
+  }
+}
